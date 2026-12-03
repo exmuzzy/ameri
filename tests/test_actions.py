@@ -801,6 +801,93 @@ def test_number_header_spec_keeps_metre_unit(tmp_path):
     assert actions.stated_piece_quantity("нет", "фланец 355 — 4 шт") == 4
 
 
+def _xlsx_spec(tmp_path, name, header, *rows):
+    import openpyxl
+
+    book = openpyxl.Workbook()
+    sheet = book.active
+    sheet.append(header)
+    for row in rows:
+        sheet.append(row)
+    path = tmp_path / name
+    book.save(path)
+    return path
+
+
+def test_length_column_with_meters_becomes_l_and_pieces(tmp_path):
+    """Колонка «Длина, мм» при единице м.п. — длина штуки, не погонаж на 1500: 5 м.п. × 1000 мм → 5 шт."""
+
+    path = _xlsx_spec(
+        tmp_path,
+        "111112-like.xlsx",
+        ["№ п/п", "Номенклатура", "Длина, мм", "Кол-во", "Ед.изм.", "Толщина материала в мм"],
+        [1, "Воздуховод круглый Ø100 (полипропилен, кл. «С»)", 1000, 5, "м.п.", 2],
+    )
+    line = actions.spec_lines_text(path)
+    assert line is not None
+    assert line.splitlines() == [
+        "1. Воздуховод круглый Ø100 (полипропилен, кл. «С») L=1000 δ=2 — 5 шт; кол-во: 5"
+    ]
+    assert "; кол-во: 1000" not in line
+
+
+def test_sample_meters_and_1500_length_become_eight_pieces(tmp_path):
+    """Эталон: 12 м и длина 1500 мм → 8 шт по 1500, как прежняя нарезка Q37."""
+
+    path = _xlsx_spec(
+        tmp_path,
+        "sample-like.xlsx",
+        ["№ п/п", "Номенклатура", "Длина, мм", "Толщина материала в мм", "Кол-во", "Ед.изм."],
+        [5, "Воздуховод ф355", 1500, 3, 12, "м"],
+    )
+    assert actions.spec_lines_text(path).splitlines() == [
+        "1. Воздуховод ф355 L=1500 δ=3 — 8 шт; кол-во: 8"
+    ]
+
+
+def test_empty_length_column_keeps_meterage(tmp_path):
+    """Пустая длина и метры — погонаж Q37, конвертер не ставит L= и не переводит в штуки."""
+
+    path = _xlsx_spec(
+        tmp_path,
+        "meters-only.xlsx",
+        ["Номенклатура", "Длина, мм", "Кол-во", "Ед.изм."],
+        ["Воздуховод Ø250", None, 6, "м"],
+        ["Отвод 90° Ø200", None, 3, "шт"],
+    )
+    assert actions.spec_lines_text(path).splitlines() == [
+        "1. Воздуховод Ø250 — 6 м; кол-во: 6",
+        "2. Отвод 90° Ø200 — 3 шт; кол-во: 3",
+    ]
+
+
+def test_length_column_with_piece_unit_adds_l(tmp_path):
+    path = _xlsx_spec(
+        tmp_path,
+        "pieces.xlsx",
+        ["Номенклатура", "Длина, мм", "Кол-во", "Ед.изм."],
+        ["Воздуховод ф160", 1000, 5, "шт"],
+    )
+    assert actions.spec_lines_text(path).splitlines() == [
+        "1. Воздуховод ф160 L=1000 — 5 шт; кол-во: 5"
+    ]
+
+
+def test_length_column_meters_remainder_is_second_piece(tmp_path):
+    """15,1 м.п. и длина 1000 мм → 15 × 1000 и остаток 100 мм отдельной строкой."""
+
+    path = _xlsx_spec(
+        tmp_path,
+        "remainder.xlsx",
+        ["Номенклатура", "Длина, мм", "Кол-во", "Ед.изм."],
+        ["Воздуховод Ø800", 1000, 15.1, "м.п."],
+    )
+    assert actions.spec_lines_text(path).splitlines() == [
+        "1. Воздуховод Ø800 L=1000 — 15 шт; кол-во: 15",
+        "2. Воздуховод Ø800 L=100 — 1 шт; кол-во: 1",
+    ]
+
+
 def test_install_prices_lone_connection_and_keeps_named_himvent(tmp_path, monkeypatch):
     """Обёртка поверх старого прототипа: воздуховод с ХИМВЕНТ не покупной, фланец 355 — одно соединение."""
 
@@ -1451,6 +1538,9 @@ def test_straight_up_to_2000_is_one_nonstandard_piece_however_written(real_duct_
     assert summary(rows_for("Воздуховод ф250 — 2 шт по 2 м", {"d": 250}, 2)) == [(2000.0, 2.0, *nonstandard)]
     assert summary(rows_for("Воздуховод 500х300 — 3 шт по 3 м", {"a": 500, "b": 300}, 3)) == [(3000.0, 3.0, *nonstandard_rect)]
     assert summary(rows_for("Воздуховод ф250 — 4 шт. по 1 м", {"d": 250}, 4)) == [(1000.0, 4.0, Decimal("1.3"), Decimal("2.55"))]
+    assert summary(rows_for("Воздуховод ф250 L=1000 — 5 шт", {"d": 250}, 5, 1000)) == [
+        (1000.0, 5.0, Decimal("1.3"), Decimal("2.55"))
+    ]
     # Без «по» связку не трактуем: длина остаётся той, что дала модель.
     assert actions.pieces_of_meters("Воздуховод ф250 — 4 шт, 8 м") is None
     assert actions.pieces_of_meters("Воздуховод ф250 — 2 шт по 2000 мм") is None

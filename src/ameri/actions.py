@@ -122,6 +122,104 @@ def _is_header(cells: list[str]) -> bool:
 
 
 UNIT_CELL = re.compile(r"(?:м|мп|м\.\s*п|п\.?\s*м|пог\.?\s*м|шт|м2|м²|кв\.?\s*м|компл|к-т|кг)\.?", re.IGNORECASE)
+# Единица колонки — погонные метры (не м² и не штуки).
+_METER_UNIT_RE = re.compile(r"^(?:м\.?\s*п\.?|п\.?\s*м\.?|пог\.?\s*м|мп|м)\.?$", re.IGNORECASE)
+_NUMBER_CELL = re.compile(r"\d+(?:[.,]\d+)?")
+
+
+def _spec_header_map(row: list[str]) -> dict[str, int]:
+    """Индексы колонок по подписям шапки. Имя и количество обязательны для сборки по колонкам."""
+
+    mapping: dict[str, int] = {}
+    for index, cell in enumerate(row):
+        low = cell.lower().strip()
+        if not low or low in INDEX_HEADERS:
+            continue
+        if "наименование" in low or low.startswith("номенклатура"):
+            mapping.setdefault("name", index)
+        elif low.startswith("длина"):
+            mapping.setdefault("length", index)
+        elif low.startswith("толщина"):
+            mapping.setdefault("thickness", index)
+        elif "единиц" in low or low.startswith("ед"):
+            mapping.setdefault("unit", index)
+        elif low.startswith(("кол-во", "количество")) or "кол" in low:
+            mapping.setdefault("qty", index)
+    return mapping
+
+
+def _cell_at(row: list[str], columns: dict[str, int], key: str) -> str:
+    index = columns.get(key)
+    if index is None or index >= len(row):
+        return ""
+    value = row[index]
+    return "" if EXCEL_ERROR.fullmatch(value) else value
+
+
+def _decimal_cell(text: str) -> Decimal | None:
+    if not text:
+        return None
+    match = _NUMBER_CELL.fullmatch(text.replace(" ", ""))
+    if match is None:
+        return None
+    return Decimal(match.group(0).replace(",", "."))
+
+
+def _format_number(value: Decimal) -> str:
+    if value == value.to_integral_value():
+        return str(int(value))
+    return format(value, "f").rstrip("0").rstrip(".")
+
+
+def _with_size_suffix(name: str, length: str, thickness: str) -> str:
+    if length:
+        name = f"{name} L={length}"
+    if thickness:
+        name = f"{name} δ={thickness}"
+    return name
+
+
+def _lines_from_mapped_row(
+    cells: list[str], columns: dict[str, int], calc_columns: set[int]
+) -> list[tuple[str, str | None]] | None:
+    """Собрать строки позиции по колонкам шапки; None — этой строке нужна старая склейка."""
+
+    useful = [cell for i, cell in enumerate(cells) if cell and i not in calc_columns]
+    if not useful:
+        return []
+    if len(useful) > 1 and all(re.fullmatch(r"\d+(?:[.,]\d+)?", cell) for cell in useful):
+        return []
+    if len(useful) == 1:
+        return [(useful[0], None)]
+    name = _cell_at(cells, columns, "name")
+    qty_text = _cell_at(cells, columns, "qty")
+    if not name or not qty_text:
+        return None
+    unit = _cell_at(cells, columns, "unit")
+    length_text = _cell_at(cells, columns, "length")
+    thickness_text = _cell_at(cells, columns, "thickness")
+    length_mm = _decimal_cell(length_text) if length_text else None
+    thickness = _format_number(_decimal_cell(thickness_text)) if _decimal_cell(thickness_text) else ""
+    qty = _decimal_cell(qty_text)
+    length_fmt = _format_number(length_mm) if length_mm is not None else ""
+    if length_mm is not None and length_mm > 0 and qty is not None and qty > 0 and _METER_UNIT_RE.fullmatch(unit):
+        total_mm = qty * Decimal(1000)
+        pieces = int(total_mm // length_mm)
+        remainder = total_mm % length_mm
+        rows: list[tuple[str, str | None]] = []
+        if pieces:
+            piece_qty = str(pieces)
+            text = _with_size_suffix(name, length_fmt, thickness)
+            rows.append((f"{text} — {piece_qty} шт", piece_qty))
+        if remainder:
+            rem_fmt = _format_number(remainder)
+            text = _with_size_suffix(name, rem_fmt, thickness)
+            rows.append((f"{text} — 1 шт", "1"))
+        return rows or None
+    qty_fmt = _format_number(qty) if qty is not None else qty_text.replace(",", ".")
+    text = _with_size_suffix(name, length_fmt, thickness)
+    suffix = f"{qty_fmt} {unit}".strip()
+    return [(f"{text} — {suffix}" if suffix else text, qty_fmt if qty is not None else None)]
 
 
 def table_lines(rows: list[list[str]]) -> list[tuple[str, str | None]]:
@@ -130,17 +228,27 @@ def table_lines(rows: list[list[str]]) -> list[tuple[str, str | None]]:
     Шапка и колонка с номером строки убираются: модель разбора путает их с позициями
     и с количеством. Строка из одной ячейки — заголовок раздела, количество у неё None.
     Колонки шапки с расчётом (площадь, цена, итого) и ошибки Excel в текст не попадают.
+    Если шапка называет колонки «Длина» и «Кол-во», длина штуки берётся из колонки длины
+    (при метрах погонаж режется на эти штуки), а не первое число после имени.
     """
 
     lines: list[tuple[str, str | None]] = []
     index_column = False
     calc_columns: set[int] = set()
+    columns: dict[str, int] | None = None
     for raw in rows:
         cells = [" ".join(str(cell).split()) for cell in raw]
         if _is_header([cell for cell in cells if cell]):
             index_column = next(cell for cell in cells if cell).lower() in INDEX_HEADERS
             calc_columns = {i for i, cell in enumerate(cells) if cell.lower().startswith(CALC_HEADERS)}
+            mapped = _spec_header_map(cells)
+            columns = mapped if "name" in mapped and "qty" in mapped else None
             continue
+        if columns is not None:
+            mapped_lines = _lines_from_mapped_row(cells, columns, calc_columns)
+            if mapped_lines is not None:
+                lines.extend(mapped_lines)
+                continue
         cells = [
             cell for i, cell in enumerate(cells) if cell and i not in calc_columns and not EXCEL_ERROR.fullmatch(cell)
         ]
